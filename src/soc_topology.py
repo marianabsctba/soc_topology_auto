@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-SOC Assessment (Sizing & Implantação) - ZIP único em Downloads + Topologia em HTML (offline)
+SOC Assessment (Sizing & Implantação) - ZIP único em Downloads + Report HTML offline + Topologia estilo PlantUML
 
-- Não grava arquivos no projeto (nem output/)
-- Gera um ÚNICO ZIP em Downloads contendo:
-  - report.html (topologia visual offline estilo "rede" por camadas/lanes)
-  - inventory.json
-  - evidence.json
-  - topology.json (nodes/edges)
+Regras:
+- NÃO grava arquivos no projeto (nem output/). Só gera 1 ZIP em Downloads.
+- ZIP contém: report.html, inventory.json, evidence.json, topology.json, README.txt
+- Windows + Linux (best effort)
+- Endpoint Security:
+  - CONFIRMADO: SecurityCenter2 (AV registrado) + Defender (Get-MpComputerStatus)
+  - A_VALIDAR: Uninstall registry + heurística por strings (bem controlada)
+- Dedup: listeners, conexões, produtos
 
-Windows + Linux (best effort). Opcional: nmap em CIDR(s) se existir.
+Uso:
+  py .\src\soc_topology.py --zip-name "Cliente_ABC"
+  py .\src\soc_topology.py --zip-name "Cliente_ABC" --cidr 10.0.0.0/24
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import platform
@@ -121,6 +126,49 @@ def hostname_fqdn() -> Tuple[str, str]:
     return hn, fq
 
 
+def get_cmd_out(evidence: Dict[str, Any], cmd_contains: str) -> str:
+    cc = cmd_contains.lower()
+    for c in evidence.get("commands", []):
+        if cc in (c.get("cmd") or "").lower():
+            return c.get("stdout") or ""
+    return ""
+
+
+def is_public_ip(host: str) -> bool:
+    """
+    Retorna True se host for IPv4/IPv6 público.
+    Se for hostname, retorna False (não resolve DNS).
+    """
+    h = (host or "").strip().strip("[]")
+    if not h:
+        return False
+    # ignora loopback e placeholders
+    if h in ("127.0.0.1", "::1", "0.0.0.0", "::"):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_global
+    except Exception:
+        return False
+
+
+def is_private_ip(host: str) -> bool:
+    h = (host or "").strip().strip("[]")
+    if not h:
+        return False
+    if h in ("127.0.0.1", "::1", "0.0.0.0", "::"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except Exception:
+        return False
+
+
+# =========================
+# Dedup helpers
+# =========================
+
 def dedupe_listeners(items: List["Listener"]) -> List["Listener"]:
     seen = set()
     out: List[Listener] = []
@@ -145,23 +193,18 @@ def dedupe_connections(items: List["Connection"]) -> List["Connection"]:
     return out
 
 
-def dedupe_findings(items: List["Finding"]) -> List["Finding"]:
-    seen = set()
-    out: List[Finding] = []
-    for it in items:
-        key = (it.category, it.name, it.confidence, (it.evidence or "").strip())
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(it)
-    return out
-
-
 def dedupe_products(items: List["EndpointProduct"]) -> List["EndpointProduct"]:
     seen = set()
     out: List[EndpointProduct] = []
     for it in items:
-        key = ((it.vendor or "").lower(), (it.product or "").lower(), (it.version or "").lower(), it.source)
+        key = (
+            (it.vendor or "").strip().lower(),
+            (it.product or "").strip().lower(),
+            (it.version or "").strip().lower(),
+            it.source,
+            it.confidence,
+            (it.category or "").strip().lower(),
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -172,14 +215,6 @@ def dedupe_products(items: List["EndpointProduct"]) -> List["EndpointProduct"]:
 # =========================
 # Data model
 # =========================
-
-@dataclass
-class Finding:
-    category: str          # Endpoint Security | Agent | Log Source | Collector | Identity | Network | Cloud
-    name: str
-    confidence: str        # CONFIRMADO | A_VALIDAR | NAO_DETECTADO
-    evidence: str
-
 
 @dataclass
 class Listener:
@@ -204,7 +239,7 @@ class EndpointProduct:
     vendor: str
     product: str
     version: Optional[str]
-    category: str          # EDR | AV | XDR | DLP | MDM/UEM | VPN | Proxy/SWG | PAM | Other
+    category: str          # AV/EDR | VPN | Proxy/SWG | Agent | DLP | MDM/UEM | PAM/MFA | Other
     confidence: str        # CONFIRMADO | A_VALIDAR
     source: str            # SecurityCenter2 | Defender | Uninstall | Service/Process
     evidence: str
@@ -232,14 +267,13 @@ class Inventory:
     listeners: List[Listener]
     connections: List[Connection]
     endpoint_products: List[EndpointProduct]
-    findings: List[Finding]
     sizing_hints: Dict[str, Any]
     nmap: Optional[Dict[str, Any]] = None
     notes: Optional[List[str]] = None
 
 
 # =========================
-# Constants / Heuristics
+# Heuristics / Signatures
 # =========================
 
 INTERESTING_PORTS = {
@@ -264,29 +298,30 @@ INTERESTING_PORTS = {
     9200: "Elasticsearch/OpenSearch",
 }
 
-# Heurística por keywords em processos/serviços/softwares (A_VALIDAR ou CONFIRMADO se bater com fonte forte)
-# Você pode ir adicionando aqui sem mexer no parser.
+# Heurística controlada: keywords mais "fortes" (evita falso positivo por "security/endpoint" genérico)
+# Use termos bem específicos de vendor/produto/serviço.
 ENDPOINT_SIGNATURES = [
     # vendor, product, category, keywords
-    ("Microsoft", "Microsoft Defender", "AV/EDR", ["windefend", "defender", "mdatp", "msmpeng"]),
-    ("CrowdStrike", "Falcon Sensor", "EDR", ["csfalcon", "falcon-sensor", "crowdstrike"]),
-    ("SentinelOne", "SentinelOne Agent", "EDR", ["sentinelagent", "sentinelone"]),
-    ("Sophos", "Sophos Endpoint", "EDR/AV", ["sophos", "savservice", "sophoshealth", "sophos mdr"]),
-    ("Trend Micro", "Trend Micro Endpoint", "EDR/AV", ["trend", "tmlisten", "ntrtscan", "ds_agent"]),
-    ("Trellix/McAfee", "McAfee Endpoint", "AV/EDR", ["mcafee", "trellix", "mfetp", "mfevtps"]),
-    ("Bitdefender", "Bitdefender Endpoint", "AV/EDR", ["bitdefender", "bdservicehost", "epsecurityservice"]),
-    ("Kaspersky", "Kaspersky Endpoint", "AV/EDR", ["kaspersky", "avp"]),
-    ("ESET", "ESET Endpoint", "AV/EDR", ["eset", "ekrn"]),
-    ("Symantec", "Symantec Endpoint Protection", "AV/EDR", ["symantec", "sep", "smc"]),
-    ("Palo Alto", "Cortex XDR Agent", "EDR", ["cortex", "xdr", "cyvera"]),
-    ("VMware", "Carbon Black", "EDR", ["carbon black", "cb", "parity", "repcli"]),
-    ("Fortinet", "FortiClient", "VPN/Endpoint", ["forticlient", "fortinet"]),
-    ("Cisco", "AnyConnect/Secure Client", "VPN", ["anyconnect", "cisco secure client"]),
-    ("Zscaler", "Zscaler Client Connector", "Proxy/SWG", ["zscaler", "zcc"]),
-    ("Netskope", "Netskope Client", "Proxy/SWG", ["netskope"]),
-    ("Palo Alto", "GlobalProtect", "VPN", ["globalprotect"]),
-    ("Okta", "Okta Verify", "MFA", ["okta"]),
-    ("Duo", "Duo Security", "MFA", ["duo"]),
+    ("Microsoft", "Microsoft Defender", "AV/EDR", ["msmpeng", "windefend", "mdatp"]),
+    ("CrowdStrike", "Falcon Sensor", "AV/EDR", ["csfalcon", "falcon-sensor"]),
+    ("SentinelOne", "SentinelOne Agent", "AV/EDR", ["sentinelagent", "sentinelone"]),
+    ("Sophos", "Sophos Endpoint", "AV/EDR", ["savservice", "sophoshealth", "sophos endpoint", "sophosinterceptx"]),
+    ("Trend Micro", "Trend Micro Endpoint", "AV/EDR", ["ntrtscan", "tmlisten", "trend micro apex", "ds_agent"]),
+    ("Trellix/McAfee", "McAfee Endpoint", "AV/EDR", ["mfetp", "mfevtps", "mcshield"]),
+    ("Bitdefender", "Bitdefender Endpoint", "AV/EDR", ["bdservicehost", "epsecurityservice"]),
+    ("Kaspersky", "Kaspersky Endpoint", "AV/EDR", ["avp.exe", "kavfs", "kaspersky endpoint security"]),
+    ("ESET", "ESET Endpoint", "AV/EDR", ["ekrn.exe", "eset security"]),
+    ("Symantec", "Symantec Endpoint Protection", "AV/EDR", ["smc.exe", "sep master service", "symantec endpoint protection"]),
+    ("Palo Alto", "Cortex XDR Agent", "AV/EDR", ["cyvera", "cortex xdr", "xdr agent"]),
+    ("VMware", "Carbon Black", "AV/EDR", ["carbon black", "cb defense", "repcli"]),
+
+    ("Fortinet", "FortiClient", "VPN", ["forticlient", "fortitray"]),
+    ("Cisco", "Cisco Secure Client / AnyConnect", "VPN", ["vpnui.exe", "anyconnect", "cisco secure client"]),
+    ("Palo Alto", "GlobalProtect", "VPN", ["pan gps", "globalprotect"]),
+
+    ("Zscaler", "Zscaler Client Connector", "Proxy/SWG", ["zscaler", "zccservice", "zsatunnel"]),
+    ("Netskope", "Netskope Client", "Proxy/SWG", ["netskope", "stagent", "nsclient"]),
+
     ("Wazuh", "Wazuh Agent", "Agent", ["wazuh-agent", "ossec-agent", "wazuhsvc"]),
     ("Elastic", "Elastic Agent", "Agent", ["elastic-agent"]),
     ("Elastic", "Beats (Filebeat/Winlogbeat/Auditbeat)", "Agent", ["filebeat", "winlogbeat", "auditbeat"]),
@@ -295,19 +330,18 @@ ENDPOINT_SIGNATURES = [
 ]
 
 CLOUD_HINTS = [
-    ("AWS", ["amazonaws.com", "aws", "ec2", "cloudfront"]),
-    ("Azure", ["windows.net", "azure", "microsoftonline.com"]),
-    ("GCP", ["googleapis.com", "gcp", "googleusercontent.com"]),
+    ("AWS", ["amazonaws.com", "cloudfront"]),
+    ("Azure", ["windows.net", "microsoftonline.com"]),
+    ("GCP", ["googleapis.com", "googleusercontent.com"]),
 ]
 
 
 # =========================
-# Collect evidence
+# Evidence collection
 # =========================
 
 def collect_evidence() -> Dict[str, Any]:
     cmds: List[str] = []
-
     if is_windows():
         cmds += [
             "whoami",
@@ -321,23 +355,19 @@ def collect_evidence() -> Dict[str, Any]:
             "tasklist /v",
             "sc query type= service state= all",
 
-            # DNS
             r'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses | Sort-Object -Unique"',
 
-            # Hardware (sizing)
             r'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer,Model,Domain,TotalPhysicalMemory | Format-List"',
             r'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Format-List"',
 
-            # Endpoint Security (fontes fortes)
-            # Security Center (AV registrados) - pode falhar sem permissão, mas tentamos
+            # Endpoint Security - fontes fortes
             r'powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | Select-Object displayName,pathToSignedProductExe,productState,timestamp | ConvertTo-Json -Depth 4 } catch { \"ERROR: SecurityCenter2 \" + $_.Exception.Message }"',
-            # Defender
-            r'powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Get-MpComputerStatus | Select-Object AMServiceEnabled,AntispywareEnabled,AntivirusEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,IsTamperProtected,NISEnabled,OnAccessProtectionEnabled,RealTimeProtectionEnabled,SignatureVersion,EngineVersion,AntivirusSignatureVersion,FullScanAge,QuickScanAge | ConvertTo-Json -Depth 4 } catch { \"ERROR: Get-MpComputerStatus \" + $_.Exception.Message }"',
+            r'powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Get-MpComputerStatus | Select-Object AMServiceEnabled,AntispywareEnabled,AntivirusEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,IsTamperProtected,NISEnabled,OnAccessProtectionEnabled,RealTimeProtectionEnabled,SignatureVersion,EngineVersion,AntivirusSignatureVersion | ConvertTo-Json -Depth 4 } catch { \"ERROR: Get-MpComputerStatus \" + $_.Exception.Message }"',
 
-            # Softwares instalados (Registry Uninstall) - bom pra “inventário”
+            # Inventário (A_VALIDAR)
             r'powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $paths=@(\"HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*\",\"HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*\"); Get-ItemProperty $paths -ErrorAction SilentlyContinue | Select-Object DisplayName,DisplayVersion,Publisher,InstallDate | Where-Object {$_.DisplayName} | Sort-Object Publisher,DisplayName | ConvertTo-Json -Depth 4 } catch { \"ERROR: Uninstall \" + $_.Exception.Message }"',
 
-            # Capacidade de telemetria (logs/audit)
+            # Telemetria disponível (capacidade)
             r'wevtutil el',
             r'auditpol /get /category:*',
         ]
@@ -357,7 +387,6 @@ def collect_evidence() -> Dict[str, Any]:
             "ps aux",
             "systemctl list-units --type=service --state=running",
             "journalctl --disk-usage",
-            # installed packages best effort (dpkg/rpm)
             "dpkg -l | head -n 200",
             "rpm -qa | head -n 200",
         ]
@@ -374,34 +403,19 @@ def collect_evidence() -> Dict[str, Any]:
 
 
 # =========================
-# Parse evidence into inventory
+# Parsers: network
 # =========================
-
-def evidence_blob(evidence: Dict[str, Any]) -> str:
-    parts: List[str] = []
-    for c in evidence.get("commands", []):
-        parts.append(c.get("cmd", ""))
-        parts.append(c.get("stdout", ""))
-        parts.append(c.get("stderr", ""))
-    return "\n".join(parts).lower()
-
-
-def get_cmd_out(evidence: Dict[str, Any], contains: str) -> str:
-    contains = contains.lower()
-    for c in evidence.get("commands", []):
-        if contains in (c.get("cmd") or "").lower():
-            return c.get("stdout") or ""
-    return ""
-
 
 def parse_dns_servers_windows(evidence: Dict[str, Any]) -> List[str]:
     servers = set()
+
     out = get_cmd_out(evidence, "Get-DnsClientServerAddress".lower())
     if out:
         for line in out.splitlines():
             line = line.strip()
             if re.match(r"^\d+\.\d+\.\d+\.\d+$", line):
                 servers.add(line)
+
     if servers:
         return sorted(servers)
 
@@ -419,6 +433,7 @@ def parse_dns_servers_windows(evidence: Dict[str, Any]) -> List[str]:
                         servers.add(m2.group(1))
                     else:
                         break
+
     return sorted(servers)
 
 
@@ -431,9 +446,9 @@ def parse_routes_windows(evidence: Dict[str, Any]) -> List[str]:
 def parse_netstat_windows(evidence: Dict[str, Any]) -> Tuple[List[Listener], List[Connection]]:
     listeners: List[Listener] = []
     conns: List[Connection] = []
-    netstat_out = get_cmd_out(evidence, "netstat -ano")
+    out = get_cmd_out(evidence, "netstat -ano")
 
-    for line in netstat_out.splitlines():
+    for line in out.splitlines():
         line = line.strip()
         if not line or line.lower().startswith(("proto", "active")):
             continue
@@ -454,6 +469,7 @@ def parse_netstat_windows(evidence: Dict[str, Any]) -> Tuple[List[Listener], Lis
             local = parts[1]
             remote = parts[2]
             state = parts[3].upper()
+
             lhost, lport = split_host_port(local)
             rhost, rport = split_host_port(remote)
 
@@ -488,9 +504,9 @@ def parse_routes_linux(evidence: Dict[str, Any]) -> List[str]:
 def parse_ss_linux(evidence: Dict[str, Any]) -> Tuple[List[Listener], List[Connection]]:
     listeners: List[Listener] = []
     conns: List[Connection] = []
-    ss_out = get_cmd_out(evidence, "ss -tunap")
+    out = get_cmd_out(evidence, "ss -tunap")
 
-    for line in ss_out.splitlines():
+    for line in out.splitlines():
         line = line.strip()
         if not line or line.lower().startswith(("netid", "state")):
             continue
@@ -522,9 +538,12 @@ def parse_ss_linux(evidence: Dict[str, Any]) -> Tuple[List[Listener], List[Conne
     return dedupe_listeners(listeners), dedupe_connections(conns)
 
 
-def parse_windows_hw(evidence: Dict[str, Any]) -> Dict[str, Any]:
-    info = {"manufacturer": None, "model": None, "domain": None, "ram_gb": None, "cpu": None, "logical_processors": None}
+# =========================
+# Parsers: hardware (Windows)
+# =========================
 
+def parse_windows_hw(evidence: Dict[str, Any]) -> Dict[str, Any]:
+    info = {"manufacturer": None, "model": None, "domain": None, "ram_gb": None, "cpu": None}
     out = get_cmd_out(evidence, "Get-CimInstance Win32_ComputerSystem".lower())
     if out:
         for line in out.splitlines():
@@ -556,30 +575,18 @@ def parse_windows_hw(evidence: Dict[str, Any]) -> Dict[str, Any]:
             v = v.strip()
             if k == "name":
                 info["cpu"] = v
-            elif k == "numberoflogicalprocessors":
-                try:
-                    info["logical_processors"] = int(re.sub(r"[^\d]", "", v))
-                except Exception:
-                    pass
 
     return info
 
 
 # =========================
-# Endpoint security detection (Windows strong sources + heuristic)
+# Endpoint Security Detection (strong + controlled heuristic)
 # =========================
 
 def parse_securitycenter2_av(evidence: Dict[str, Any]) -> List[EndpointProduct]:
-    """
-    CONFIRMADO quando conseguimos ler SecurityCenter2 AntiVirusProduct.
-    """
     out = get_cmd_out(evidence, "SecurityCenter2".lower())
-    if not out:
+    if not out or out.strip().startswith("ERROR:"):
         return []
-
-    if out.strip().startswith("ERROR:"):
-        return []
-
     try:
         data = json.loads(out)
     except Exception:
@@ -593,6 +600,7 @@ def parse_securitycenter2_av(evidence: Dict[str, Any]) -> List[EndpointProduct]:
         ts = (it.get("timestamp") or "").strip()
         if not dn:
             continue
+        # vendor aproximado
         vendor = dn.split(" ")[0] if dn else "Unknown"
         prods.append(EndpointProduct(
             vendor=vendor,
@@ -601,19 +609,14 @@ def parse_securitycenter2_av(evidence: Dict[str, Any]) -> List[EndpointProduct]:
             category="AV/EDR",
             confidence="CONFIRMADO",
             source="SecurityCenter2",
-            evidence=f"displayName={dn}; exe={path}; timestamp={ts}"
+            evidence=f"exe={path}; timestamp={ts}"
         ))
     return prods
 
 
 def parse_defender_status(evidence: Dict[str, Any]) -> List[EndpointProduct]:
-    """
-    CONFIRMADO quando Get-MpComputerStatus retorna JSON válido.
-    """
     out = get_cmd_out(evidence, "Get-MpComputerStatus".lower())
-    if not out:
-        return []
-    if out.strip().startswith("ERROR:"):
+    if not out or out.strip().startswith("ERROR:"):
         return []
     try:
         d = json.loads(out)
@@ -625,7 +628,7 @@ def parse_defender_status(evidence: Dict[str, Any]) -> List[EndpointProduct]:
         return []
 
     ver = d.get("AntivirusSignatureVersion") or d.get("SignatureVersion") or d.get("EngineVersion")
-    evidence_txt = " | ".join([
+    ev = " | ".join([
         f"AV={d.get('AntivirusEnabled')}",
         f"RTP={d.get('RealTimeProtectionEnabled')}",
         f"Tamper={d.get('IsTamperProtected')}",
@@ -639,19 +642,18 @@ def parse_defender_status(evidence: Dict[str, Any]) -> List[EndpointProduct]:
         category="AV/EDR",
         confidence="CONFIRMADO",
         source="Defender",
-        evidence=evidence_txt
+        evidence=ev
     )]
 
 
 def parse_uninstall_inventory(evidence: Dict[str, Any]) -> List[EndpointProduct]:
     """
-    A_VALIDAR: inventário por Uninstall keys.
-    Útil pra descobrir DLP/VPN/EDR/Proxy/MDM etc.
+    A_VALIDAR (inventário). Filtra agressivamente para não criar "todos os EDRs":
+    - só entra se bater em assinatura específica (ENDPOINT_SIGNATURES), OU
+    - publisher/nome contiver vendor forte (trend micro, kaspersky, crowdstrike etc.)
     """
     out = get_cmd_out(evidence, "Uninstall".lower())
-    if not out:
-        return []
-    if out.strip().startswith("ERROR:"):
+    if not out or out.strip().startswith("ERROR:"):
         return []
 
     try:
@@ -661,6 +663,14 @@ def parse_uninstall_inventory(evidence: Dict[str, Any]) -> List[EndpointProduct]
 
     items = data if isinstance(data, list) else [data]
     prods: List[EndpointProduct] = []
+
+    # vendors fortes (fallback)
+    strong_vendors = [
+        "microsoft", "crowdstrike", "sentinelone", "sophos", "trend micro", "kaspersky", "eset",
+        "symantec", "broadcom", "trellix", "mcafee", "bitdefender", "zscaler", "netskope",
+        "palo alto", "vmware", "carbon black", "splunk", "wazuh", "elastic"
+    ]
+
     for it in items:
         name = (it.get("DisplayName") or "").strip()
         ver = (it.get("DisplayVersion") or "").strip() or None
@@ -668,39 +678,57 @@ def parse_uninstall_inventory(evidence: Dict[str, Any]) -> List[EndpointProduct]
         if not name:
             continue
 
-        # classifica por assinatura
-        cat = "Other"
-        vendor = pub or (name.split(" ")[0] if name else "Unknown")
         lowered = f"{pub} {name}".lower()
 
+        matched = None
         for v, prod, category, kws in ENDPOINT_SIGNATURES:
             if any(kw.lower() in lowered for kw in kws):
-                vendor = v
-                cat = category
+                matched = (v, prod, category)
                 break
 
-        # filtra alguns ruídos comuns (você pode ajustar depois)
-        if len(name) < 3:
+        # fallback vendor check (bem mais restritivo que antes)
+        has_strong_vendor = any(v in lowered for v in strong_vendors)
+
+        if not matched and not has_strong_vendor:
             continue
 
-        prods.append(EndpointProduct(
-            vendor=vendor,
-            product=name,
-            version=ver,
-            category=cat,
-            confidence="A_VALIDAR",
-            source="Uninstall",
-            evidence=f"Publisher={pub}"
-        ))
+        if matched:
+            vendor, product, category = matched
+            prods.append(EndpointProduct(
+                vendor=vendor,
+                product=name,  # mantém o nome real do uninstall
+                version=ver,
+                category=category,
+                confidence="A_VALIDAR",
+                source="Uninstall",
+                evidence=f"Publisher={pub}"
+            ))
+        else:
+            vendor = pub or (name.split(" ")[0] if name else "Unknown")
+            prods.append(EndpointProduct(
+                vendor=vendor,
+                product=name,
+                version=ver,
+                category="Other",
+                confidence="A_VALIDAR",
+                source="Uninstall",
+                evidence=f"Publisher={pub}"
+            ))
 
-    return prods
+    # limita para não explodir relatório
+    prods = dedupe_products(prods)
+    return prods[:80]
 
 
 def heuristic_from_process_services(evidence: Dict[str, Any]) -> List[EndpointProduct]:
     """
-    A_VALIDAR: detecta por keywords em tasklist/sc query.
+    A_VALIDAR: matching controlado por keywords fortes nas evidências.
     """
-    blob = evidence_blob(evidence)
+    blob = "\n".join(
+        (c.get("stdout") or "") + "\n" + (c.get("stderr") or "")
+        for c in evidence.get("commands", [])
+    ).lower()
+
     prods: List[EndpointProduct] = []
     for v, prod, category, kws in ENDPOINT_SIGNATURES:
         hit = None
@@ -718,174 +746,39 @@ def heuristic_from_process_services(evidence: Dict[str, Any]) -> List[EndpointPr
                 source="Service/Process",
                 evidence=f"match='{hit}'"
             ))
-    return prods
+    return dedupe_products(prods)
 
 
 def detect_endpoint_products(evidence: Dict[str, Any]) -> List[EndpointProduct]:
-    prods: List[EndpointProduct] = []
-    if is_windows():
-        prods += parse_securitycenter2_av(evidence)
-        prods += parse_defender_status(evidence)
-        prods += heuristic_from_process_services(evidence)
-        prods += parse_uninstall_inventory(evidence)
-    else:
-        # Linux: por enquanto heurístico (melhorar depois com dpkg/rpm + systemctl mapping)
-        prods += heuristic_from_process_services(evidence)
-
-    # dedupe
-    prods = dedupe_products(prods)
-
-    # Se SecurityCenter2 trouxe produto X, e uninstall trouxe o mesmo nome, a gente pode “subir” confiança.
-    # Mantemos ambos, mas o report vai destacar CONFIRMADO primeiro.
-    return prods
-
-
-def detect_findings(evidence: Dict[str, Any], listeners: List[Listener], conns: List[Connection], endpoint_products: List[EndpointProduct]) -> List[Finding]:
-    findings: List[Finding] = []
-
-    # Endpoint security tools (do inventário)
-    for p in endpoint_products:
-        findings.append(Finding(
-            category="Endpoint Security",
-            name=f"{p.vendor} - {p.product}",
-            confidence=p.confidence,
-            evidence=f"{p.category} | {p.source} | {p.evidence}"
-        ))
-
-    # Identity hints (ports)
-    ports_seen = {l.port for l in listeners}
-    if any(p in ports_seen for p in (88, 389, 636, 445, 53)):
-        ev = ", ".join(str(p) for p in sorted(ports_seen.intersection({88, 389, 636, 445, 53})))
-        findings.append(Finding(category="Identity", name="Serviços de Identidade (AD/LDAP/Kerberos/SMB/DNS)", confidence="A_VALIDAR", evidence=f"listeners ports: {ev}"))
-    else:
-        findings.append(Finding(category="Identity", name="Serviços de Identidade (AD/LDAP/Kerberos/SMB/DNS)", confidence="NAO_DETECTADO", evidence=""))
-
-    # Collector hints by ports
-    collector_ports = {514, 1514, 1515, 5044, 9200, 5601}
-    seen = ports_seen.intersection(collector_ports)
-    if seen:
-        ev = ", ".join(f"{p}({INTERESTING_PORTS.get(p,'')})" for p in sorted(seen))
-        findings.append(Finding(category="Collector", name="Listeners típicos de coleta (SIEM/forwarders)", confidence="A_VALIDAR", evidence=ev))
-    else:
-        findings.append(Finding(category="Collector", name="Listeners típicos de coleta (SIEM/forwarders)", confidence="NAO_DETECTADO", evidence=""))
-
-    # Cloud hints: remote destinations
-    remotes = [c.remote.lower() for c in conns if c.remote]
-    rem_blob = "\n".join(remotes)
-    for cname, kws in CLOUD_HINTS:
-        hit = None
-        for kw in kws:
-            if kw.lower() in rem_blob:
-                hit = kw
-                break
-        if hit:
-            findings.append(Finding(category="Cloud", name=f"Indícios de {cname}", confidence="A_VALIDAR", evidence=f"remote match='{hit}'"))
-        else:
-            findings.append(Finding(category="Cloud", name=f"Indícios de {cname}", confidence="NAO_DETECTADO", evidence=""))
-
-    return dedupe_findings(findings)
-
-
-def sizing_hints(listeners: List[Listener], conns: List[Connection], endpoint_products: List[EndpointProduct], findings: List[Finding]) -> Dict[str, Any]:
-    hints: Dict[str, Any] = {}
-
-    ports = sorted({l.port for l in listeners})
-    hints["interesting_listeners"] = [{"port": p, "label": INTERESTING_PORTS.get(p, "")} for p in ports if p in INTERESTING_PORTS]
-    hints["connection_count_observed"] = len(conns)
-    hints["listener_count_observed"] = len(listeners)
-
-    confirmed_products = [asdict(p) for p in endpoint_products if p.confidence == "CONFIRMADO"]
-    hints["endpoint_security_confirmed"] = confirmed_products
-
-    # Data sources capacity (Windows)
-    if is_windows():
-        wevt = get_cmd_out({"commands": []}, "noop")  # placeholder to keep structure in mind
-        # (we don't parse more here, but evidence.json will have auditpol/wevtutil)
-
-    recs = []
-    if any(p.confidence == "CONFIRMADO" for p in endpoint_products):
-        recs.append("Há produtos de endpoint security CONFIRMADOS neste host. Validar escopo (quantos endpoints/servidores) e integração (agent/API/syslog) para sizing do SOC.")
-    else:
-        recs.append("Nenhum produto de endpoint security foi CONFIRMADO. Pode ser endpoint sem AV/EDR ou coleta bloqueada. Validar com TI/segurança do cliente.")
-    if any(l.port in (514, 5044, 1514, 1515) for l in listeners):
-        recs.append("Há listeners típicos de forwarding/coleta (Syslog/Beats/Wazuh). Validar origens e retenção (hot/warm/cold) para sizing.")
-    if any(l.port in (88, 389, 636, 445, 53) for l in listeners):
-        recs.append("Há indícios de serviços de identidade/DNS/AD. Validar integração de logs (Security, AD auditing, etc.) e requisitos de correlação.")
-    hints["recommendations"] = recs
-
-    # A validar
-    hints["a_validar"] = [asdict(f) for f in findings if f.confidence == "A_VALIDAR"]
-
-    return hints
-
-
-def build_inventory(evidence: Dict[str, Any]) -> Inventory:
-    hn = evidence.get("host") or socket.gethostname()
-    fq = evidence.get("fqdn") or socket.getfqdn()
-    os_name = evidence.get("platform") or platform.platform()
-    arch = platform.machine() or ""
-
-    domain = None
-    manufacturer = None
-    model = None
-    cpu = None
-    ram_gb = None
-
-    dns: List[str] = []
-    routes: List[str] = []
-    listeners: List[Listener] = []
-    conns: List[Connection] = []
-    notes: List[str] = []
+    products: List[EndpointProduct] = []
 
     if is_windows():
-        dns = parse_dns_servers_windows(evidence)
-        routes = parse_routes_windows(evidence)
-        listeners, conns = parse_netstat_windows(evidence)
-        hw = parse_windows_hw(evidence)
-        domain = hw.get("domain")
-        manufacturer = hw.get("manufacturer")
-        model = hw.get("model")
-        cpu = hw.get("cpu")
-        ram_gb = hw.get("ram_gb")
-        if not dns:
-            notes.append("DNS servers não detectados (PowerShell restrito?).")
+        strong = []
+        strong += parse_securitycenter2_av(evidence)
+        strong += parse_defender_status(evidence)
+        strong = dedupe_products(strong)
+
+        products += strong
+
+        weak = []
+        weak += heuristic_from_process_services(evidence)
+        weak += parse_uninstall_inventory(evidence)
+        weak = dedupe_products(weak)
+
+        # Se já existe CONFIRMADO do mesmo vendor, não duplicar com A_VALIDAR do mesmo vendor+produto genérico
+        confirmed_vendors = {p.vendor.strip().lower() for p in strong}
+        filtered_weak: List[EndpointProduct] = []
+        for p in weak:
+            v = p.vendor.strip().lower()
+            if v in confirmed_vendors and "defender" in (p.product or "").lower():
+                continue
+            filtered_weak.append(p)
+
+        products += filtered_weak
     else:
-        dns = parse_dns_servers_linux(evidence)
-        routes = parse_routes_linux(evidence)
-        listeners, conns = parse_ss_linux(evidence)
+        products += heuristic_from_process_services(evidence)
 
-    listeners = dedupe_listeners(listeners)
-    conns = dedupe_connections(conns)
-
-    endpoint_products = detect_endpoint_products(evidence)
-    findings = detect_findings(evidence, listeners, conns, endpoint_products)
-    hints = sizing_hints(listeners, conns, endpoint_products, findings)
-
-    host = HostFacts(
-        hostname=hn,
-        fqdn=fq,
-        os=os_name,
-        arch=arch,
-        collected_at=evidence.get("collected_at") or now_iso(),
-        domain=domain,
-        manufacturer=manufacturer,
-        model=model,
-        cpu=cpu,
-        ram_gb=ram_gb,
-    )
-
-    return Inventory(
-        host=host,
-        dns_servers=dns,
-        routes=routes,
-        listeners=listeners,
-        connections=conns,
-        endpoint_products=endpoint_products,
-        findings=findings,
-        sizing_hints=hints,
-        notes=notes or None,
-        nmap=None,
-    )
+    return dedupe_products(products)
 
 
 # =========================
@@ -943,13 +836,107 @@ def run_nmap(cidrs: List[str]) -> Dict[str, Any]:
 
 
 # =========================
-# Topology graph (lanes)
+# Inventory builder
+# =========================
+
+def build_inventory(evidence: Dict[str, Any]) -> Inventory:
+    hn = evidence.get("host") or socket.gethostname()
+    fq = evidence.get("fqdn") or socket.getfqdn()
+    os_name = evidence.get("platform") or platform.platform()
+    arch = platform.machine() or ""
+
+    domain = None
+    manufacturer = None
+    model = None
+    cpu = None
+    ram_gb = None
+
+    dns: List[str] = []
+    routes: List[str] = []
+    listeners: List[Listener] = []
+    conns: List[Connection] = []
+    notes: List[str] = []
+
+    if is_windows():
+        dns = parse_dns_servers_windows(evidence)
+        routes = parse_routes_windows(evidence)
+        listeners, conns = parse_netstat_windows(evidence)
+        hw = parse_windows_hw(evidence)
+        domain = hw.get("domain")
+        manufacturer = hw.get("manufacturer")
+        model = hw.get("model")
+        cpu = hw.get("cpu")
+        ram_gb = hw.get("ram_gb")
+        if not dns:
+            notes.append("DNS servers não detectados (PowerShell restrito?).")
+    else:
+        dns = parse_dns_servers_linux(evidence)
+        routes = parse_routes_linux(evidence)
+        listeners, conns = parse_ss_linux(evidence)
+
+    listeners = dedupe_listeners(listeners)
+    conns = dedupe_connections(conns)
+
+    endpoint_products = detect_endpoint_products(evidence)
+
+    host = HostFacts(
+        hostname=hn,
+        fqdn=fq,
+        os=os_name,
+        arch=arch,
+        collected_at=evidence.get("collected_at") or now_iso(),
+        domain=domain,
+        manufacturer=manufacturer,
+        model=model,
+        cpu=cpu,
+        ram_gb=ram_gb,
+    )
+
+    # sizing hints
+    ports_seen = {l.port for l in listeners}
+    confirmed = [p for p in endpoint_products if p.confidence == "CONFIRMADO"]
+    aval = [p for p in endpoint_products if p.confidence != "CONFIRMADO"]
+
+    sizing: Dict[str, Any] = {}
+    sizing["listener_count_observed"] = len(listeners)
+    sizing["connection_count_observed"] = len(conns)
+    sizing["endpoint_security_confirmed_count"] = len(confirmed)
+    sizing["endpoint_security_a_validar_count"] = len(aval)
+    sizing["interesting_listeners"] = [{"port": p, "label": INTERESTING_PORTS.get(p, "")} for p in sorted(ports_seen) if p in INTERESTING_PORTS]
+
+    recs: List[str] = []
+    if confirmed:
+        recs.append("Há Endpoint Security CONFIRMADO neste host (fonte forte). Validar escopo (qtd endpoints/servidores) e integração para sizing do SOC.")
+    else:
+        recs.append("Nenhum Endpoint Security foi CONFIRMADO por fonte forte. Pode ser bloqueio/permissão ou ausência no host. Validar com TI/segurança do cliente.")
+    if any(p in ports_seen for p in (514, 5044, 1514, 1515)):
+        recs.append("Há listeners típicos de forwarding/coleta (Syslog/Beats/Wazuh). Validar origens e retenção para sizing.")
+    if any(p in ports_seen for p in (53, 88, 389, 636, 445)):
+        recs.append("Há indícios de identidade/DNS/AD. Validar ingestão de logs e requisitos de correlação no SIEM.")
+    sizing["recommendations"] = recs
+
+    return Inventory(
+        host=host,
+        dns_servers=dns,
+        routes=routes,
+        listeners=listeners,
+        connections=conns,
+        endpoint_products=endpoint_products,
+        sizing_hints=sizing,
+        notes=notes or None,
+        nmap=None,
+    )
+
+
+# =========================
+# Topology: PlantUML-style boxes + connectors
 # =========================
 
 def build_topology(inv: Inventory) -> Dict[str, Any]:
     """
-    Topologia em camadas estilo "rede":
-      endpoints -> identity -> collectors -> siem -> network -> internet
+    Topologia enxuta (tipo PlantUML):
+      Host -> Endpoint Security -> Identity -> Collectors -> SIEM -> Internet
+           -> Network (nmap) (opcional)
     """
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
@@ -960,104 +947,70 @@ def build_topology(inv: Inventory) -> Dict[str, Any]:
     def add_edge(src: str, dst: str, label: str = "") -> None:
         edges.append({"from": src, "to": dst, "label": label})
 
-    # Host (endpoint principal)
-    host_id = "host"
-    host_label = inv.host.hostname
-    if inv.host.domain:
-        host_label += f"\\nDomain: {inv.host.domain}"
-    add_node(host_id, host_label, lane="endpoints", kind="host")
+    # Host
+    host_label = inv.host.hostname + (f"\\nDomain: {inv.host.domain}" if inv.host.domain else "")
+    add_node("host", host_label, "endpoints", "host")
 
-    # Endpoint security bucket (confirmados primeiro, depois a_validar)
+    # Endpoint security: uma caixa só
     confirmed = [p for p in inv.endpoint_products if p.confidence == "CONFIRMADO"]
     aval = [p for p in inv.endpoint_products if p.confidence != "CONFIRMADO"]
-
     if confirmed or aval:
-        add_node("eps", "Endpoint Security\\n(ferramentas)", lane="endpoints", kind="bucket")
-        add_edge(host_id, "eps", "protect")
+        add_node("eps", f"Endpoint Security\\n{len(confirmed)} confirmado(s) / {len(aval)} a validar", "endpoints", "bucket")
+        add_edge("host", "eps", "protect")
 
-        # primeiro CONFIRMADO
-        i = 1
-        for p in (confirmed[:10] + aval[:10]):
-            nid = f"ep{i}"
-            kind = "agent" if p.confidence == "CONFIRMADO" else "service"
-            add_node(nid, f"{p.vendor}\\n{p.product}", lane="endpoints", kind=kind)
-            add_edge("eps", nid, p.source)
-            i += 1
-
-    # Identity lane (inferência por listeners)
+    # Identity (por portas)
     ports_seen = {l.port for l in inv.listeners}
-    id_ports = sorted(ports_seen.intersection({88, 389, 636, 445, 53}))
-    if id_ports:
-        add_node("identity", "Identity/AD/DNS\\n(A validar)", lane="identity", kind="bucket_warn")
-        add_edge(host_id, "identity", "auth/dns")
-        for i, p in enumerate(id_ports[:10], start=1):
-            nid = f"id{i}"
-            add_node(nid, f"{p} {INTERESTING_PORTS.get(p,'')}", lane="identity", kind="service")
-            add_edge("identity", nid, "")
+    if ports_seen.intersection({53, 88, 389, 636, 445}):
+        add_node("identity", "Identity (AD/DNS)\\nA validar", "identity", "bucket_warn")
+        add_edge("host", "identity", "auth/dns")
 
-    # Collectors lane
-    collector_ports = sorted(ports_seen.intersection({514, 1514, 1515, 5044}))
-    if collector_ports:
-        add_node("collectors", "Collectors/Forwarders\\n(A validar)", lane="collectors", kind="bucket")
-        add_edge(host_id, "collectors", "logs")
-        for i, p in enumerate(collector_ports[:10], start=1):
-            nid = f"col{i}"
-            add_node(nid, f"{p} {INTERESTING_PORTS.get(p,'')}", lane="collectors", kind="collector")
-            add_edge("collectors", nid, "")
+    # Collectors/Forwarders
+    if ports_seen.intersection({514, 1514, 1515, 5044}):
+        add_node("collectors", "Collectors / Forwarders\\nA validar", "collectors", "bucket")
+        add_edge("host", "collectors", "logs")
 
-    # SIEM lane (index/dashboard) por portas típicas
-    siem_ports = sorted(ports_seen.intersection({9200, 5601}))
-    if siem_ports:
-        add_node("siem", "SIEM/Index/Dashboard\\n(A validar)", lane="siem", kind="bucket")
-        add_edge("collectors" if collector_ports else host_id, "siem", "ingest")
-        for i, p in enumerate(siem_ports[:10], start=1):
-            nid = f"si{i}"
-            add_node(nid, f"{p} {INTERESTING_PORTS.get(p,'')}", lane="siem", kind="siem")
-            add_edge("siem", nid, "")
+    # SIEM
+    if ports_seen.intersection({9200, 5601}):
+        add_node("siem", "SIEM / Index / Dashboard\\nA validar", "siem", "bucket")
+        # se tiver collectors, liga deles; senão liga do host
+        add_edge("collectors" if any(n["id"] == "collectors" for n in nodes) else "host", "siem", "ingest")
 
-    # Network lane (nmap)
+    # Network (nmap)
     if inv.nmap and inv.nmap.get("hosts_up"):
-        add_node("net", f"Rede (nmap)\\n({inv.nmap.get('count_up',0)} up)", lane="network", kind="bucket")
-        add_edge(host_id, "net", "discover")
-        for i, h in enumerate(inv.nmap["hosts_up"][:18], start=1):
-            ip = h.get("ip", f"host{i}")
-            ports = h.get("open_ports", [])
-            show = []
-            for pp in ports:
-                prt = pp.get("port")
-                if prt in INTERESTING_PORTS:
-                    show.append(str(prt))
-            top_ports = ", ".join(show[:6]) if show else ", ".join(str(pp.get("port")) for pp in ports[:6]) or "-"
-            nid = f"n{i}"
-            add_node(nid, f"{ip}\\nopen: {top_ports}", lane="network", kind="netnode")
-            add_edge("net", nid, "")
+        add_node("net", f"Network (nmap)\\n{inv.nmap.get('count_up',0)} host(s) up", "network", "bucket")
+        add_edge("host", "net", "discover")
 
-    # Internet lane (destinos remotos observados)
-    freq: Dict[str, int] = {}
+    # Remotos: separar internos vs públicos
+    freq_pub: Dict[str, int] = {}
+    freq_priv: Dict[str, int] = {}
     for c in inv.connections:
-        r = (c.remote or "").strip("[]")
-        if not r or r in ("*", "0.0.0.0", "::"):
+        r = (c.remote or "").strip().strip("[]")
+        if not r or r in ("*", "0.0.0.0", "::", "127.0.0.1", "::1"):
             continue
-        freq[r] = freq.get(r, 0) + 1
-    top_remotes = sorted(freq.items(), key=lambda x: x[1], reverse=True)[:12]
-    if top_remotes:
-        add_node("internet", "Cloud/Internet (observado)", lane="internet", kind="bucket")
-        add_edge(host_id, "internet", "flows")
-        for i, (r, count) in enumerate(top_remotes, start=1):
-            nid = f"r{i}"
-            add_node(nid, f"{r}\\nflows={count}", lane="internet", kind="remote")
-            add_edge("internet", nid, "")
+        if is_public_ip(r):
+            freq_pub[r] = freq_pub.get(r, 0) + 1
+        elif is_private_ip(r):
+            freq_priv[r] = freq_priv.get(r, 0) + 1
 
-    # dedupe nodes/edges by id/from-to-label
+    if freq_priv:
+        add_node("internal_flows", f"Internal Flows\\n{len(freq_priv)} destino(s)", "network", "bucket_warn")
+        add_edge("host", "internal_flows", "flows")
+
+    if freq_pub:
+        add_node("internet", "Cloud / Internet\\n(observado)", "internet", "bucket")
+        add_edge("host", "internet", "flows")
+
+    # dedupe nodes by id
     node_by_id: Dict[str, Dict[str, Any]] = {}
     for n in nodes:
         node_by_id[n["id"]] = n
     nodes = list(node_by_id.values())
 
+    # dedupe edges
     edge_seen = set()
     edges2 = []
     for e in edges:
-        k = (e["from"], e["to"], e.get("label",""))
+        k = (e["from"], e["to"], e.get("label", ""))
         if k in edge_seen:
             continue
         edge_seen.add(k)
@@ -1067,25 +1020,11 @@ def build_topology(inv: Inventory) -> Dict[str, Any]:
 
 
 # =========================
-# HTML report (offline topology with lanes)
+# HTML report (offline)
 # =========================
 
 def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
-    # Findings table
-    rows = []
-    for f in inv.findings:
-        badge = f.confidence
-        rows.append(
-            "<tr>"
-            f"<td>{html_escape(f.category)}</td>"
-            f"<td>{html_escape(f.name)}</td>"
-            f"<td><span class='badge {badge.lower()}'>{html_escape(badge)}</span></td>"
-            f"<td class='mono'>{html_escape(f.evidence)}</td>"
-            "</tr>"
-        )
-    findings_table = "\n".join(rows) if rows else "<tr><td colspan='4'>-</td></tr>"
-
-    # Endpoint products summary
+    # Endpoint products table (separado por categoria correta)
     confirmed_eps = [p for p in inv.endpoint_products if p.confidence == "CONFIRMADO"]
     aval_eps = [p for p in inv.endpoint_products if p.confidence != "CONFIRMADO"]
 
@@ -1104,19 +1043,20 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
         )
     eps_table = "\n".join(eps_rows) if eps_rows else "<tr><td colspan='7'>Nenhuma ferramenta detectada.</td></tr>"
 
-    recs = inv.sizing_hints.get("recommendations", []) if inv.sizing_hints else []
-    recs_html = "".join(f"<li>{html_escape(r)}</li>" for r in recs) if recs else "<li>-</li>"
-
+    # Network previews
     dns_html = ", ".join(inv.dns_servers) if inv.dns_servers else "-"
     routes_preview = "\n".join(inv.routes[:80]) if inv.routes else "-"
     listeners_preview = "\n".join(
         f"{l.proto} {l.local}:{l.port} {INTERESTING_PORTS.get(l.port,'')}".strip()
-        for l in inv.listeners[:160]
+        for l in inv.listeners[:180]
     ) or "-"
     conns_preview = "\n".join(
         f"{c.proto} {c.local}:{c.lport} -> {c.remote}:{c.rport}".strip()
-        for c in inv.connections[:160]
+        for c in inv.connections[:180]
     ) or "-"
+
+    recs = inv.sizing_hints.get("recommendations", []) if inv.sizing_hints else []
+    recs_html = "".join(f"<li>{html_escape(r)}</li>" for r in recs) if recs else "<li>-</li>"
 
     topo_json = json.dumps(topology, ensure_ascii=False)
 
@@ -1125,7 +1065,7 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>SOC Assessment Report - {html_escape(inv.host.hostname)}</title>
+  <title>SOC Assessment - {html_escape(inv.host.hostname)}</title>
   <style>
     body {{ font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 24px; color: #111; background: #fff; }}
     h1 {{ margin: 0 0 6px 0; }}
@@ -1139,9 +1079,8 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
     .badge {{ display:inline-block; padding: 2px 8px; border-radius: 999px; border:1px solid #e5e7eb; font-size: 12px; }}
     .confirmado {{ background:#ecfdf5; border-color:#10b981; }}
     .a_validar {{ background:#fffbeb; border-color:#f59e0b; }}
-    .nao_detectado {{ background:#f8fafc; border-color:#cbd5e1; }}
     .hint {{ color:#374151; font-size: 13px; }}
-    .topoWrap {{ border:1px solid #e5e7eb; border-radius: 12px; padding: 10px; }}
+    .topoWrap {{ border:1px solid #e5e7eb; border-radius: 12px; padding: 10px; overflow:auto; }}
     .btn {{ cursor:pointer; border:1px solid #e5e7eb; border-radius: 10px; padding: 8px 10px; background:#fff; }}
     .btn:hover {{ background:#fafafa; }}
   </style>
@@ -1163,16 +1102,16 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
       <div><b>CPU:</b> {html_escape(inv.host.cpu or "-")}</div>
       <div><b>RAM (GB):</b> {html_escape(str(inv.host.ram_gb) if inv.host.ram_gb is not None else "-")}</div>
       <div><b>DNS:</b> {html_escape(dns_html)}</div>
-      <div class="hint" style="margin-top:10px;"><b>Observação:</b> coleta “best effort” e pode ser parcial em ambientes com hardening/GPO/EDR.</div>
+      <div class="hint" style="margin-top:10px;"><b>Observação:</b> coleta “best effort”; ambientes com hardening/GPO/EDR podem reduzir visibilidade.</div>
     </div>
   </div>
 
-  <h2 style="margin-top:18px;">Topologia (offline) — estilo rede</h2>
+  <h2 style="margin-top:18px;">Topologia (offline) — estilo PlantUML</h2>
   <div class="topoWrap">
     <div class="hint" style="margin-bottom:10px;">
       <button class="btn" onclick="downloadTopologyJson()">baixar topology.json</button>
     </div>
-    <svg id="toposvg" width="100%" height="520" viewBox="0 0 1500 520" role="img" aria-label="Topologia">
+    <svg id="toposvg" width="1500" height="520" viewBox="0 0 1500 520" role="img" aria-label="Topologia">
       <rect x="0" y="0" width="1500" height="520" fill="#ffffff"></rect>
     </svg>
   </div>
@@ -1189,23 +1128,11 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
     </table>
   </div>
 
-  <h2 style="margin-top:18px;">Findings (data sources)</h2>
-  <div class="card">
-    <table>
-      <thead>
-        <tr><th>Categoria</th><th>Item</th><th>Status</th><th>Evidência</th></tr>
-      </thead>
-      <tbody>
-        {findings_table}
-      </tbody>
-    </table>
-  </div>
-
   <div class="grid" style="margin-top:12px;">
     <div class="card">
       <h2>Recomendações para sizing</h2>
       <ul>{recs_html}</ul>
-      <div class="hint"><b>Contagens:</b> conexões observadas={inv.sizing_hints.get("connection_count_observed",0)}; listeners={inv.sizing_hints.get("listener_count_observed",0)}</div>
+      <div class="hint"><b>Contagens:</b> conexões={inv.sizing_hints.get("connection_count_observed",0)}; listeners={inv.sizing_hints.get("listener_count_observed",0)}</div>
     </div>
     <div class="card">
       <h2>Routes (amostra)</h2>
@@ -1240,27 +1167,55 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
 
     function drawTopology() {{
       const svg = document.getElementById("toposvg");
-      while (svg.childNodes.length > 1) svg.removeChild(svg.lastChild);
-
       const nodes = TOPO.nodes || [];
       const edges = TOPO.edges || [];
 
-      // Lanes (colunas) estilo topologia de rede
+      // lanes fixas (colunas)
       const lanes = [
         {{ key: "endpoints", title: "Endpoints / Host", x: 40,  w: 220 }},
         {{ key: "identity",  title: "Identity (AD/DNS)", x: 280, w: 220 }},
         {{ key: "collectors",title: "Collectors / Forwarders", x: 520, w: 220 }},
         {{ key: "siem",      title: "SIEM / Index / Dashboard", x: 760, w: 220 }},
-        {{ key: "network",   title: "Network (nmap)", x: 1000, w: 220 }},
+        {{ key: "network",   title: "Network (nmap / internal)", x: 1000, w: 220 }},
         {{ key: "internet",  title: "Cloud / Internet", x: 1240, w: 220 }},
       ];
 
+      // agrupa por lane
+      const byLane = {{}};
+      for (const n of nodes) {{
+        const k = n.lane || "endpoints";
+        if (!byLane[k]) byLane[k] = [];
+        byLane[k].push(n);
+      }}
+
+      // altura dinâmica: base + 1 linha por nó
+      let maxCount = 1;
+      for (const L of lanes) {{
+        const c = (byLane[L.key] || []).length;
+        if (c > maxCount) maxCount = c;
+      }}
+      const height = Math.max(520, 120 + maxCount * 90);
+      svg.setAttribute("height", String(height));
+      svg.setAttribute("viewBox", "0 0 1500 " + height);
+
+      // limpa svg (mantém primeiro rect)
+      while (svg.childNodes.length > 1) svg.removeChild(svg.lastChild);
+      const bg = document.createElementNS("http://www.w3.org/2000/svg","rect");
+      bg.setAttribute("x","0"); bg.setAttribute("y","0");
+      bg.setAttribute("width","1500"); bg.setAttribute("height", String(height));
+      bg.setAttribute("fill","#ffffff");
+      svg.appendChild(bg);
+
+      const laneMap = {{}};
+      for (const L of lanes) laneMap[L.key] = L;
+
+      // desenha lanes
       for (const L of lanes) {{
         const rect = document.createElementNS("http://www.w3.org/2000/svg","rect");
         rect.setAttribute("x", L.x);
         rect.setAttribute("y", 20);
         rect.setAttribute("width", L.w);
-        rect.setAttribute("height", 480);
+        rect.setAttribute("height", height - 40);
         rect.setAttribute("rx", 14);
         rect.setAttribute("fill", "#fafafa");
         rect.setAttribute("stroke", "#e5e7eb");
@@ -1276,24 +1231,15 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
         svg.appendChild(t);
       }}
 
-      const laneMap = {{}};
-      for (const L of lanes) laneMap[L.key] = L;
-
-      const byLane = {{}};
-      for (const n of nodes) {{
-        const k = n.lane || "endpoints";
-        if (!byLane[k]) byLane[k] = [];
-        byLane[k].push(n);
-      }}
-
+      // posições: poucas caixas por lane, empilhadas (PlantUML vibe)
       const pos = {{}};
-      for (const k in byLane) {{
-        const list = byLane[k];
-        const L = laneMap[k] || laneMap["endpoints"];
-        let y = 90;
+      for (const key in byLane) {{
+        const list = byLane[key];
+        const L = laneMap[key] || laneMap["endpoints"];
+        let y = 110;
         for (const n of list) {{
           pos[n.id] = {{ x: L.x + (L.w/2), y: y }};
-          y += 74;
+          y += 90;
         }}
       }}
 
@@ -1302,16 +1248,11 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
           host:        {{ fill:"#111",   stroke:"#111",   text:"#fff" }},
           bucket:      {{ fill:"#e2e8f0", stroke:"#94a3b8", text:"#111" }},
           bucket_warn: {{ fill:"#fffbeb", stroke:"#f59e0b", text:"#111" }},
-          agent:       {{ fill:"#10b981", stroke:"#059669", text:"#fff" }},
-          service:     {{ fill:"#0ea5e9", stroke:"#0284c7", text:"#fff" }},
-          collector:   {{ fill:"#8b5cf6", stroke:"#7c3aed", text:"#fff" }},
-          siem:        {{ fill:"#64748b", stroke:"#475569", text:"#fff" }},
-          netnode:     {{ fill:"#334155", stroke:"#1f2937", text:"#fff" }},
-          remote:      {{ fill:"#ef4444", stroke:"#dc2626", text:"#fff" }},
         }};
         return map[kind] || {{ fill:"#e5e7eb", stroke:"#cbd5e1", text:"#111" }};
       }}
 
+      // edges (conectores)
       for (const e of edges) {{
         const a = pos[e.from], b = pos[e.to];
         if (!a || !b) continue;
@@ -1321,14 +1262,14 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
         line.setAttribute("y1", a.y);
         line.setAttribute("x2", b.x);
         line.setAttribute("y2", b.y);
-        line.setAttribute("stroke", "#cbd5e1");
+        line.setAttribute("stroke", "#94a3b8");
         line.setAttribute("stroke-width", "2");
         svg.appendChild(line);
 
         if (e.label) {{
           const t = document.createElementNS("http://www.w3.org/2000/svg","text");
           t.setAttribute("x", (a.x + b.x)/2);
-          t.setAttribute("y", (a.y + b.y)/2 - 6);
+          t.setAttribute("y", (a.y + b.y)/2 - 8);
           t.setAttribute("font-size", "12");
           t.setAttribute("fill", "#334155");
           t.textContent = e.label;
@@ -1336,6 +1277,7 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
         }}
       }}
 
+      // nodes (caixinhas)
       for (const n of nodes) {{
         const p = pos[n.id];
         if (!p) continue;
@@ -1345,8 +1287,8 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
         g.setAttribute("transform", "translate(" + p.x + "," + p.y + ")");
         svg.appendChild(g);
 
-        const w = (n.kind === "host") ? 220 : 200;
-        const h = 56;
+        const w = (n.kind === "host") ? 220 : 210;
+        const h = 60;
 
         const r = document.createElementNS("http://www.w3.org/2000/svg","rect");
         r.setAttribute("x", -w/2);
@@ -1361,7 +1303,7 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
 
         const text = document.createElementNS("http://www.w3.org/2000/svg","text");
         text.setAttribute("x", "0");
-        text.setAttribute("y", "-6");
+        text.setAttribute("y", "-8");
         text.setAttribute("text-anchor", "middle");
         text.setAttribute("font-size", "13");
         text.setAttribute("fill", s.text);
@@ -1386,7 +1328,7 @@ def build_report_html(inv: Inventory, topology: Dict[str, Any]) -> str:
 
 
 # =========================
-# ZIP creation (only output)
+# ZIP output (only)
 # =========================
 
 def write_zip_to_downloads(zip_name_base: str, report_html: str, inventory: Inventory, evidence: Dict[str, Any], topology: Dict[str, Any]) -> Path:
@@ -1409,7 +1351,7 @@ def write_zip_to_downloads(zip_name_base: str, report_html: str, inventory: Inve
         z.writestr(
             "README.txt",
             "SOC Assessment bundle\n"
-            "- Abra report.html (topologia offline)\n"
+            "- Abra report.html (topologia offline, estilo PlantUML)\n"
             "- inventory.json/evidence.json/topology.json para evidência e integração\n"
         )
 
@@ -1421,7 +1363,7 @@ def write_zip_to_downloads(zip_name_base: str, report_html: str, inventory: Inve
 # =========================
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="SOC Assessment (zip-only in Downloads) + HTML topology offline (lanes)")
+    ap = argparse.ArgumentParser(description="SOC Assessment (zip-only in Downloads) + HTML offline + PlantUML-style topology")
     ap.add_argument("--cidr", action="append", default=[], help="CIDR(s) para nmap (opcional). Pode repetir.")
     ap.add_argument("--zip-name", default=None, help="Prefixo do ZIP (ex: Cliente_ABC).")
     args = ap.parse_args()
